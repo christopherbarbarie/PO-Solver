@@ -3,11 +3,12 @@
 import argparse
 import csv
 import math
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
 
-from ansys.aedt.core import Desktop, Hfss
+from ansys.aedt.core import Desktop, Hfss, settings
 from ansys.aedt.core.generic.constants import IncidentWaveType
 
 
@@ -140,6 +141,19 @@ def positive_int(value):
     return number
 
 
+def release_session(desktop):
+    if desktop is None:
+        return True
+    # An unresponsive server may fail while enumerating its open projects.
+    for close_projects in (True, False):
+        try:
+            require(desktop.release_desktop(close_projects=close_projects), "release the AEDT session")
+            return True
+        except Exception as error:
+            print(f"Warning: AEDT session cleanup failed: {error}", file=sys.stderr, flush=True)
+    return False
+
+
 def run_surface(desktop, stl, project, args):
     print(f"Processing {stl.name}", flush=True)
     project.parent.mkdir(parents=True, exist_ok=True)
@@ -168,6 +182,8 @@ def run_surface(desktop, stl, project, args):
 
     row = None
     if not args.build_only:
+        if setup.name not in (hfss.setup_names or []):
+            raise RuntimeError(f"HFSS did not return setup {setup.name!r} for this project.")
         require(hfss.analyze_setup(setup.name), "solve the SBR+ setup")
         frequency, value = read_far_field(hfss, setup, sphere)
         if not math.isclose(frequency, args.frequency_hz):
@@ -215,15 +231,16 @@ def main():
     if len(set(projects)) != len(projects):
         parser.error("Each STL in the directory must have a distinct filename stem.")
     csv_path = output / "rETotal.csv"
-    if csv_path.exists() or any(project.exists() for project in projects):
+    failures_path = output / "failed_cases.csv"
+    if csv_path.exists() or failures_path.exists() or any(project.exists() for project in projects):
         parser.error(f"Output already exists in {output}. Choose a different --output-dir.")
     output.mkdir(parents=True, exist_ok=True)
 
-    desktop = Desktop(
-        version=args.aedt_version,
-        non_graphical=True,
-        new_desktop=True,
-    )
+    desktop = None
+    failed_count = 0
+    release_on_exception = settings.release_on_exception
+    # Keep cleanup under the batch's control when a PyAEDT call raises.
+    settings.release_on_exception = False
     try:
         csv_context = nullcontext() if args.build_only else csv_path.open("x", newline="", encoding="utf-8")
         with csv_context as stream:
@@ -233,16 +250,37 @@ def main():
                 writer.writerow(["stl_file", *columns] if batch else columns)
             for stl, project in zip(stls, projects):
                 started = perf_counter()
-                row = run_surface(desktop, stl, project, args)
+                if desktop is None:
+                    desktop = Desktop(version=args.aedt_version, non_graphical=True, new_desktop=True)
+                try:
+                    row = run_surface(desktop, stl, project, args)
+                except Exception as error:
+                    detail = f"{type(error).__name__}: {error}"
+                    print(f"Failed {stl.name}: {detail}", file=sys.stderr, flush=True)
+                    with failures_path.open("a" if failed_count else "x", newline="", encoding="utf-8") as failures:
+                        failure_writer = csv.writer(failures)
+                        if not failed_count:
+                            failure_writer.writerow(["stl_file", "project", "error"])
+                        failure_writer.writerow([stl.name, str(project), detail])
+                    failed_count += 1
+                    release_session(desktop)
+                    desktop = None
+                    continue
                 if stream is not None:
                     writer.writerow([stl.name, *row] if batch else row)
                     stream.flush()
                 print(f"Finished {stl.name} in {perf_counter() - started:.1f} s.", flush=True)
         if not args.build_only:
-            print(f"Saved {len(stls)} result(s) to {csv_path}", flush=True)
+            print(f"Saved {len(stls) - failed_count} result(s) to {csv_path}", flush=True)
+        if failed_count:
+            print(f"{failed_count} case(s) failed. See {failures_path}", file=sys.stderr, flush=True)
     finally:
-        desktop.release_desktop()
+        try:
+            released = release_session(desktop)
+        finally:
+            settings.release_on_exception = release_on_exception
+    return int(failed_count > 0 or not released)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

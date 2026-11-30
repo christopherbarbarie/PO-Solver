@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import perf_counter
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.spatial import Delaunay
@@ -76,13 +77,18 @@ def main():
     freq = c / wavelength
     dx = wavelength / 4
     H = 0.3
-    sigma = 0.3
-    h = 500*wavelength
+    sigmas = [0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35]
+    h_lambda = 500
+    h = h_lambda*wavelength
     seed = 23
-    N = 10
-    dir_name = 'H_0p3_sigma_0p3_h_500'
+    N = 50
     print(f'frequency = {freq:.4e} Hz')
-    generate_realizations(N, H, sigma, h, wavelength, dx, seed, dir_name)
+    start = perf_counter()
+    for sigma in sigmas:
+        dir_name = f'H_{H}_sigma_{sigma}_h_{h_lambda}_seed_{seed}'.replace('.', 'p')
+        generate_realizations(N, H, sigma, h, wavelength, dx, seed, dir_name)
+    elapsed = perf_counter() - start
+    print(f'generated {2 * N * len(sigmas)} realizations in {elapsed:.2f} seconds')
     return
 
 if __name__ == "__main__":

@@ -1,22 +1,32 @@
-$ErrorActionPreference = 'Stop'
-
-$runTime = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
-$outputDir = Join-Path 'hfss_data' "batch_h500_single_bounce_$runTime"
-$hfssArgs = @(
-    '.\run_hfss_sbr.py'
-    '.\stl_files\H_0p3_sigma_0p3_h_500'
-    '--height-m', '5000'
-    '--max-bounces', '1'
-    '--ptd-utd', 'off'
-    '--field', 'scattered'
-    '--output-dir', $outputDir
+param(
+    [string]$StlDirectory = '.\stl_files\H_0p3_sigma_0p3_h_500_seed_23'
 )
+
+$ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $repoRoot
 $batchTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $batchExitCode = 1
 try {
+    $stlFolder = Get-Item -LiteralPath $StlDirectory
+    if (-not $stlFolder.PSIsContainer) {
+        throw "Expected an STL directory. Received $StlDirectory."
+    }
+
+    $runTime = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+    $outputDir = Join-Path 'hfss_data' "$($stlFolder.Name)_single_bounce_$runTime"
+    $hfssArgs = @(
+        '.\run_hfss_sbr.py'
+        $stlFolder.FullName
+        '--height-m', '5000'
+        '--max-bounces', '1'
+        '--ptd-utd', 'off'
+        '--field', 'scattered'
+        '--output-dir', $outputDir
+    )
+
+    Write-Host "Starting $($stlFolder.Name)"
     uv run python @hfssArgs
     $batchExitCode = $LASTEXITCODE
 } finally {
