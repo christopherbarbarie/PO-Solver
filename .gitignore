@@ -223,3 +223,6 @@ __marimo__/
 *.jpg
 *.pdf
 *.npz
+
+/hfss_data/
+/stl_files/
