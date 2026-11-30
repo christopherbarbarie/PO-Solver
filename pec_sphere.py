@@ -1,9 +1,11 @@
+from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 import plotly.graph_objects as go
 import plotly.express as px
 from matplotlib.ticker import FuncFormatter
 from scipy.special import hankel2, jv, assoc_legendre_p
+from hffs_utils import load_hfss_mono_rcs
 
 def calculate_H_hat(kr, n):
     # alternative form of the spherical hankel function of the second kind
@@ -143,8 +145,8 @@ def run_po_solver(a, f, E_0_mag, r_mag, phi_s, theta_s):
     #print(f'phi_s = {phi_s*180/np.pi:.2f} deg')
 
     # discretize the lit region (bottom hemisphere) of the sphere for integration
-    N_theta = 100
-    N_phi = 100
+    N_theta = 50
+    N_phi = 50
     theta_grid = np.linspace(np.pi/2, np.pi, N_theta)
     phi_grid = np.linspace(0, 2*np.pi, N_phi, endpoint=False)
     d_theta = theta_grid[1] - theta_grid[0]
@@ -207,11 +209,36 @@ def compute_monostatic_rcs_po(f, a):
         rcs[idx] = 4 * np.pi * r_mag**2 * np.abs(E_theta[0])**2
     return rcs
 
-def plot_monostatic_rcs(sphere_radii, analytical_rcs, numerical_rcs, wavelength):
+def plot_monostatic_rcs_comparison(r_a, analytical_rcs, r_po, po_rcs, r_hfss, hfss_rcs, wavelength):
+    # analytical trace should match balanis figure (11-29)
+    fig, ax = plt.subplots()
+    ax.semilogy(r_a/wavelength, analytical_rcs/(np.pi*r_a**2), ':', label='Analytical')
+    ax.semilogy(r_po/wavelength, po_rcs/(np.pi*r_po**2), 'o', label='PO')
+    ax.semilogy(r_hfss/wavelength, hfss_rcs/(np.pi*r_hfss**2), 'x', label='HFSS')
+    ax.set_xlabel(r'$a/\lambda_0$')
+    ax.set_ylabel(r'$\sigma/\pi a^2$')
+    ax.set_title('Normalized Monostatic RCS')
+    ax.legend()
+    ax.set_ylim(0.01, 5)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda val, pos: f'{val:g}')) # decimal instead of scientific notation
+    return
+
+def plot_analytical_monostatic_rcs(sphere_radii, analytical_rcs, wavelength):
     # analytical trace should match balanis figure (11-29)
     fig, ax = plt.subplots()
     ax.semilogy(sphere_radii/wavelength, analytical_rcs/(np.pi*sphere_radii**2), ':', label='Analytical')
-    ax.semilogy(sphere_radii/wavelength, numerical_rcs/(np.pi*sphere_radii**2), '--', label='Numerical')
+    ax.set_xlabel(r'$a/\lambda_0$')
+    ax.set_ylabel(r'$\sigma/\pi a^2$')
+    ax.set_title('Normalized Monostatic RCS')
+    ax.legend()
+    ax.set_ylim(0.01, 5)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda val, pos: f'{val:g}')) # decimal instead of scientific notation
+    return
+
+def plot_analytical_and_hfss_monostatic(sphere_radii_a, analytical_rcs, sphere_radii_h, h_rcs, wavelength):
+    fig, ax = plt.subplots()
+    ax.semilogy(sphere_radii_a/wavelength, analytical_rcs/(np.pi*sphere_radii_a**2), ':', label='Analytical')
+    ax.semilogy(sphere_radii_h/wavelength, h_rcs/(np.pi*sphere_radii_h**2), 'x', label='HFSS')
     ax.set_xlabel(r'$a/\lambda_0$')
     ax.set_ylabel(r'$\sigma/\pi a^2$')
     ax.set_title('Normalized Monostatic RCS')
@@ -260,10 +287,16 @@ def main():
     #E_r, E_theta, E_phi = run_po_solver(a, f, E0_mag, r_mag, phi_s, theta_s)
     #plot_scattered_fields(theta_s, a/wavelength, E_r_a, E_theta_a, E_phi_a, E_r, E_theta, E_phi)
 
-    sphere_radii = np.linspace(0.02, 1.6, 100) * wavelength # m
+    sphere_radii = np.linspace(0.02, 2, 200) * wavelength # m
+    #print(f'a_min = {np.min(sphere_radii)} m')
+    #print(f'a_max = {np.max(sphere_radii)} m')
+    rcs_fname = Path(__file__).resolve().parent / 'hfss_data' / 'sphere_rcs_creeping.csv'
+    a_hfss, rcs_hfss = load_hfss_mono_rcs(rcs_fname)
     analytical_monostatic_rcs = calculate_analytical_monostatic_rcs(f, sphere_radii)
-    po_monostatic_rcs = compute_monostatic_rcs_po(f, sphere_radii)
-    plot_monostatic_rcs(sphere_radii, analytical_monostatic_rcs, po_monostatic_rcs, wavelength)
+    plot_analytical_and_hfss_monostatic(sphere_radii, analytical_monostatic_rcs, a_hfss, rcs_hfss, wavelength)
+    #plot_analytical_monostatic_rcs(sphere_radii, analytical_monostatic_rcs, wavelength)
+    #po_monostatic_rcs = compute_monostatic_rcs_po(f, a_hfss)
+    #plot_monostatic_rcs_comparison(sphere_radii, analytical_monostatic_rcs, a_hfss, po_monostatic_rcs, a_hfss, rcs_hfss, wavelength)
 
     plt.show()
     return

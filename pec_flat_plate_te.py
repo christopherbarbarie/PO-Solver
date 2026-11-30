@@ -1,7 +1,9 @@
+from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 import plotly.graph_objects as go
 import plotly.express as px
+from hffs_utils import load_hffs_rE_theta_far_field
 
 def calculate_analytical_fields(a, b, k0, theta_i, theta_s, phi_s, r, H0):
     # np.sinc(u) = sin(pi*u)/(pi*u); Balanis (11-38) through (11-40).
@@ -89,22 +91,18 @@ def plot_geometry(a, b, k_hat_i, E_hat_i, n_hat, alpha_i, beta_i):
     fig.show(renderer='browser', config=dict(scrollZoom=True))
     return fig
 
-def main():
+def run_po_solver(f, theta_s, a, b, theta_i, phi_s, r_mag):
     c = 3e8
-    f = 1e9
-    eta0 = 120*np.pi
     wavelength = c / f
     k = 2 * np.pi * f / c
+    N_s = len(theta_s)
 
     # flat plate
-    a = 5 * wavelength
-    b = 5 * wavelength
     n_hat = np.array([0, 0, 1]) # x,y,z
     R_par = 1
     R_perp = -1
 
     # source
-    theta_i = 30 * np.pi/180
     phi_i = 270 * np.pi/180
     i_hat = calc_i_hat(theta_i, phi_i)
     # local basis
@@ -119,10 +117,6 @@ def main():
     E_0 = E_perp * alpha_i + E_par * beta_i
 
     # observer, N_s x 3 array
-    N_s = 150
-    r_mag = 100 * wavelength
-    phi_s = 90 * np.pi/180
-    theta_s = np.linspace(-90, 90, N_s) * np.pi/180
     r_hat_x = np.sin(theta_s)*np.cos(phi_s)
     r_hat_y = np.sin(theta_s)*np.sin(phi_s)
     r_hat_z = np.cos(theta_s)
@@ -172,35 +166,57 @@ def main():
 
     E_spherical = transform_cartesian_to_spherical(E_s, theta_s, phi_s)
     E_r, E_theta, E_phi = E_spherical.T
+    return E_theta, E_phi
 
+def main():
+    c = 3e8
+    f = 1e9
+    eta0 = 120*np.pi
+    wavelength = c / f
+    k = 2 * np.pi * f / c
+
+    a = 5 * wavelength
+    b = 5 * wavelength
+    N_s = 181
+    theta_s = np.linspace(-90, 90, N_s) * np.pi/180
+    phi_s = 90 * np.pi/180
+    theta_i = 30 * np.pi/180
+    r_mag = 100 * wavelength
+
+
+    E_theta, E_phi = run_po_solver(f, theta_s, a, b, theta_i, phi_s, r_mag)
     theta_s_analytical = np.linspace(-np.pi/2, np.pi/2, 1000)
     E_theta_analytical, E_phi_analytical = calculate_analytical_fields(a, b, k, theta_i, theta_s_analytical, phi_s, r_mag, 1/eta0)
 
-    plot_geometry(a, b, i_hat, E_0, n_hat, alpha_i, beta_i)
+    hffs_fname = Path(__file__).resolve().parent / 'hfss_data' / 'rE_theta_flat_plate_te.csv'
+    theta_s_hffs, rEtheta_hffs = load_hffs_rE_theta_far_field(hffs_fname)
+
+    #plot_geometry(a, b, i_hat, E_0, n_hat, alpha_i, beta_i)
 
     fig, ax = plt.subplots()
-    ax.plot(theta_s_analytical*180/np.pi, np.abs(E_theta_analytical), ':', label='analytical')
-    ax.plot(theta_s*180/np.pi, np.abs(E_theta), 'x', label='numerical')
+    ax.plot(theta_s_analytical*180/np.pi, r_mag*np.abs(E_theta_analytical), '--', label='analytical')
+    ax.plot(theta_s*180/np.pi, r_mag*np.abs(E_theta), 'x', label='numerical')
+    ax.plot(theta_s_hffs, rEtheta_hffs, 'o', label='SBR+')
     ax.set_xlabel(r'$\theta_s$ [deg]')
-    ax.set_ylabel(r'$|E_{\theta}|$')
+    ax.set_ylabel(r'$|r E_{\theta}|$')
     ax.legend()
-    ax.set_title(r'$|E_{\theta}|$')
+    ax.set_title(r'$|r E_{\theta}|$')
 
-    fig2, ax2 = plt.subplots()
-    ax2.plot(theta_s_analytical*180/np.pi, np.abs(E_phi_analytical), ':', label='analytical')
-    ax2.plot(theta_s*180/np.pi, np.abs(E_phi), 'x', label='numerical')
-    ax2.set_xlabel(r'$\theta_s$ [deg]')
-    ax2.set_ylabel(r'$|E_{\phi}|$')
-    ax2.legend()
-    ax2.set_title(r'$|E_{\phi}|$')
+    #fig2, ax2 = plt.subplots()
+    #ax2.plot(theta_s_analytical*180/np.pi, r_mag*np.abs(E_phi_analytical), ':', label='analytical')
+    #ax2.plot(theta_s*180/np.pi, r_mag*np.abs(E_phi), 'x', label='numerical')
+    #ax2.set_xlabel(r'$\theta_s$ [deg]')
+    #ax2.set_ylabel(r'$|r E_{\phi}|$')
+    #ax2.legend()
+    #ax2.set_title(r'$|r E_{\phi}|$')
 
-    fig3, ax3 = plt.subplots()
-    ax3.plot(theta_s_analytical*180/np.pi, np.zeros_like(theta_s_analytical), ':', label='analytical')
-    ax3.plot(theta_s*180/np.pi, np.abs(E_r), 'x', label='numerical')
-    ax3.set_xlabel(r'$\theta_s$ [deg]')
-    ax3.set_ylabel(r'$|E_{r}|$')
-    ax3.legend()
-    ax3.set_title(r'$|E_{r}|$')
+    #fig3, ax3 = plt.subplots()
+    #ax3.plot(theta_s_analytical*180/np.pi, np.zeros_like(theta_s_analytical), ':', label='analytical')
+    #ax3.plot(theta_s*180/np.pi, np.abs(E_r), 'x', label='numerical')
+    #ax3.set_xlabel(r'$\theta_s$ [deg]')
+    #ax3.set_ylabel(r'$|E_{r}|$')
+    #ax3.legend()
+    #ax3.set_title(r'$|E_{r}|$')
 
     plt.show()
     return
