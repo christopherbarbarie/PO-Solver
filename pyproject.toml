@@ -7,6 +7,7 @@ dependencies = [
     "matplotlib>=3.11.2",
     "numpy>=2.5.4",
     "plotly>=7.1.0",
+    "pyaedt>=1.11.0",
     "pyglet<2",
     "roughsynth",
     "scipy>=1.18.1",
