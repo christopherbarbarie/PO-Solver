@@ -222,3 +222,6 @@ __marimo__/
 .png
 .jpg
 .pdf
+
+/hfss_data/
+/stl_files/
