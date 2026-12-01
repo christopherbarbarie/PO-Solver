@@ -1,5 +1,7 @@
 param(
-    [string]$StlDirectory = '.\stl_files\H_0p3_sigma_0p3_h_500_seed_23'
+    [string]$StlDirectory = '.\stl_files\H_0p3_sigma_0p3_h_500_seed_23',
+    [ValidateRange(1, 2147483647)]
+    [int]$MaxFiles
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,8 +16,7 @@ try {
         throw "Expected an STL directory. Received $StlDirectory."
     }
 
-    $runTime = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
-    $outputDir = Join-Path 'hfss_data' "$($stlFolder.Name)_single_bounce_$runTime"
+    $outputDir = Join-Path 'hfss_data' "$($stlFolder.Name)_single_bounce"
     $hfssArgs = @(
         '.\run_hfss_sbr.py'
         $stlFolder.FullName
@@ -25,6 +26,9 @@ try {
         '--field', 'scattered'
         '--output-dir', $outputDir
     )
+    if ($PSBoundParameters.ContainsKey('MaxFiles')) {
+        $hfssArgs += '--max-files', "$MaxFiles"
+    }
 
     Write-Host "Starting $($stlFolder.Name)"
     uv run python @hfssArgs

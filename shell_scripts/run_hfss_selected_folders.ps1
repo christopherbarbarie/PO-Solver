@@ -1,5 +1,8 @@
 param(
-    [string[]]$FolderNames
+    [string[]]$FolderNames,
+    [ValidateRange(1, 2147483647)]
+    [int]$MaxFiles,
+    [switch]$MultiBounce
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,12 +23,17 @@ if ($missing) {
     throw "STL folders missing or empty: $($missing -join ', ')"
 }
 
-$wrapper = Join-Path $PSScriptRoot 'run_hfss_single_bounce.ps1'
+$wrapperName = if ($MultiBounce) { 'run_hfss_multi_bounce.ps1' } else { 'run_hfss_single_bounce.ps1' }
+$wrapper = Join-Path $PSScriptRoot $wrapperName
+$limitArgs = @{}
+if ($PSBoundParameters.ContainsKey('MaxFiles')) {
+    $limitArgs.MaxFiles = $MaxFiles
+}
 $failedFolders = @()
 $exitCode = 0
 foreach ($folder in $folders) {
     try {
-        & $wrapper -StlDirectory $folder.FullName
+        & $wrapper -StlDirectory $folder.FullName @limitArgs
         $folderExitCode = $LASTEXITCODE
     } catch {
         Write-Warning "Batch $($folder.Name) encountered an error. $($_.Exception.Message)"

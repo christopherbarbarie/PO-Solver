@@ -2,9 +2,11 @@
 
 import argparse
 import csv
+import io
 import math
+import re
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from time import perf_counter
 
@@ -17,6 +19,8 @@ PTD_UTD_SETTINGS = {
     "ptd": "PTD Correction",
     "ptd-utd": "PTD Correction + UTD Rays",
 }
+RESULT_COLUMNS = ["frequency_hz", "phi_deg", "theta_deg", "field", "rETotal_V"]
+BATCH_RESULT_COLUMNS = ["stl_file", *RESULT_COLUMNS]
 
 
 def require(result, action):
@@ -141,6 +145,11 @@ def positive_int(value):
     return number
 
 
+def stl_sort_key(path):
+    parts = re.split(r"([0-9]+)", path.name.casefold())
+    return tuple(int(part) if index % 2 else part for index, part in enumerate(parts)), path.name
+
+
 def release_session(desktop):
     if desktop is None:
         return True
@@ -152,6 +161,57 @@ def release_session(desktop):
         except Exception as error:
             print(f"Warning: AEDT session cleanup failed: {error}", file=sys.stderr, flush=True)
     return False
+
+
+@contextmanager
+def open_results(path, resume):
+    with path.open("r+" if resume else "x+", newline="", encoding="utf-8") as stream:
+        # Closing the file releases the lock, including after a process crash.
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield stream
+
+
+def read_completed_cases(stream, stls, args):
+    contents = stream.read()
+    reader = csv.DictReader(io.StringIO(contents, newline=""), strict=True)
+    if reader.fieldnames != BATCH_RESULT_COLUMNS or not contents.endswith(("\n", "\r")):
+        raise ValueError("The existing results CSV has an unexpected header or incomplete final line.")
+
+    expected_names = {stl.name.casefold() for stl in stls}
+    completed = set()
+    for row in reader:
+        if None in row or None in row.values():
+            raise ValueError(f"Malformed result on CSV line {reader.line_num}.")
+        name = row["stl_file"].casefold()
+        if name not in expected_names or name in completed:
+            raise ValueError(f"Unexpected or duplicate STL in the existing results: {row['stl_file']!r}.")
+        if (
+            row["field"] != args.field
+            or not math.isclose(float(row["frequency_hz"]), args.frequency_hz)
+            or float(row["phi_deg"]) != 0
+            or float(row["theta_deg"]) != 0
+            or not math.isfinite(float(row["rETotal_V"]))
+        ):
+            raise ValueError(f"Existing result for {row['stl_file']} has different settings or invalid data.")
+        completed.add(name)
+    stream.seek(0, io.SEEK_END)
+    return completed
+
+
+def retry_project_path(project):
+    if not project.parent.exists():
+        return project
+    attempt = 1
+    while (project.parent / f"retry_{attempt}").exists():
+        attempt += 1
+    return project.parent / f"retry_{attempt}" / project.name
 
 
 def run_surface(desktop, stl, project, args):
@@ -212,6 +272,8 @@ def main():
     parser.add_argument("--aedt-version", default="2025.2", help="Installed AEDT release (default: 2025.2)")
     parser.add_argument("--output-dir", type=Path, help="Directory for the HFSS projects and CSV")
     parser.add_argument("--build-only", action="store_true", help="Save the projects without running the solver")
+    parser.add_argument("--max-files", type=positive_int, help="Use at most this many STLs in numeric filename order")
+    parser.add_argument("--resume", action="store_true", help="Append missing STL results to an existing batch CSV")
     args = parser.parse_args()
 
     source = args.stl.resolve()
@@ -225,6 +287,10 @@ def main():
     else:
         parser.error(f"Expected an existing STL file or directory. Received {source}")
 
+    available_stls = stls
+    if args.max_files is not None:
+        stls = sorted(available_stls, key=stl_sort_key)[:args.max_files]
+
     output_name = source.name if batch else source.stem
     output = (args.output_dir or Path(__file__).parent / "hfss_data" / output_name).resolve()
     projects = [(output / stl.stem if batch else output) / "rough_surface.aedt" for stl in stls]
@@ -232,7 +298,10 @@ def main():
         parser.error("Each STL in the directory must have a distinct filename stem.")
     csv_path = output / "rETotal.csv"
     failures_path = output / "failed_cases.csv"
-    if csv_path.exists() or failures_path.exists() or any(project.exists() for project in projects):
+    if args.resume:
+        if not batch or args.build_only or args.output_dir is None or not csv_path.is_file():
+            parser.error("--resume requires an STL directory and --output-dir with an existing batch rETotal.csv.")
+    elif csv_path.exists() or failures_path.exists() or any(project.exists() for project in projects):
         parser.error(f"Output already exists in {output}. Choose a different --output-dir.")
     output.mkdir(parents=True, exist_ok=True)
 
@@ -242,24 +311,35 @@ def main():
     # Keep cleanup under the batch's control when a PyAEDT call raises.
     settings.release_on_exception = False
     try:
-        csv_context = nullcontext() if args.build_only else csv_path.open("x", newline="", encoding="utf-8")
+        cases = list(zip(stls, projects))
+        csv_context = nullcontext() if args.build_only else open_results(csv_path, args.resume)
         with csv_context as stream:
+            if args.resume:
+                try:
+                    completed = read_completed_cases(stream, available_stls, args)
+                except (ValueError, TypeError, csv.Error) as error:
+                    parser.error(f"Cannot resume {csv_path}. {error}")
+                cases = [(stl, project) for stl, project in cases if stl.name.casefold() not in completed]
+                print(f"Resuming with {len(stls) - len(cases)} completed and {len(cases)} pending case(s).", flush=True)
             if stream is not None:
                 writer = csv.writer(stream)
-                columns = ["frequency_hz", "phi_deg", "theta_deg", "field", "rETotal_V"]
-                writer.writerow(["stl_file", *columns] if batch else columns)
-            for stl, project in zip(stls, projects):
+                if not args.resume:
+                    writer.writerow(BATCH_RESULT_COLUMNS if batch else RESULT_COLUMNS)
+                    stream.flush()
+            for stl, project in cases:
                 started = perf_counter()
                 if desktop is None:
                     desktop = Desktop(version=args.aedt_version, non_graphical=True, new_desktop=True)
                 try:
+                    if args.resume:
+                        project = retry_project_path(project)
                     row = run_surface(desktop, stl, project, args)
                 except Exception as error:
                     detail = f"{type(error).__name__}: {error}"
                     print(f"Failed {stl.name}: {detail}", file=sys.stderr, flush=True)
-                    with failures_path.open("a" if failed_count else "x", newline="", encoding="utf-8") as failures:
+                    with failures_path.open("a", newline="", encoding="utf-8") as failures:
                         failure_writer = csv.writer(failures)
-                        if not failed_count:
+                        if failures.tell() == 0:
                             failure_writer.writerow(["stl_file", "project", "error"])
                         failure_writer.writerow([stl.name, str(project), detail])
                     failed_count += 1
@@ -271,7 +351,7 @@ def main():
                     stream.flush()
                 print(f"Finished {stl.name} in {perf_counter() - started:.1f} s.", flush=True)
         if not args.build_only:
-            print(f"Saved {len(stls) - failed_count} result(s) to {csv_path}", flush=True)
+            print(f"Saved {len(cases) - failed_count} result(s) to {csv_path}", flush=True)
         if failed_count:
             print(f"{failed_count} case(s) failed. See {failures_path}", file=sys.stderr, flush=True)
     finally:
