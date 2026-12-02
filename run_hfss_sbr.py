@@ -21,6 +21,12 @@ PTD_UTD_SETTINGS = {
 }
 RESULT_COLUMNS = ["frequency_hz", "phi_deg", "theta_deg", "field", "rETotal_V"]
 BATCH_RESULT_COLUMNS = ["stl_file", *RESULT_COLUMNS]
+FIELD_COMPONENTS = ("rETheta", "rEPhi")
+FIELD_COMPONENT_COLUMNS = [
+    f"{component}_{part}_V"
+    for component in FIELD_COMPONENTS
+    for part in ("mag", "real", "imag")
+]
 
 
 def require(result, action):
@@ -110,25 +116,41 @@ def build_model(hfss, stl, height_m, frequency_hz, permittivity, stl_unit, field
     return setup, sphere
 
 
-def read_far_field(hfss, setup, sphere):
+def read_field_sample(data, expression, formula):
+    frequency, values = require(
+        data.get_expression_data(expression, formula=formula, convert_to_si=True),
+        f"read {formula}({expression})",
+    )
+    if any(
+        samples is None or len(samples) != 1 or not math.isfinite(samples[0])
+        for samples in (frequency, values)
+    ):
+        raise RuntimeError(f"Expected one finite {formula}({expression}) sample at Phi=0 and Theta=0.")
+    return frequency[0], values[0]
+
+
+def read_far_field(hfss, setup, sphere, field_components=True):
+    expressions = ["rETotal", *FIELD_COMPONENTS] if field_components else ["rETotal"]
     data = require(
         hfss.post.get_solution_data(
-            expressions="rETotal",
+            expressions=expressions,
             setup_sweep_name=f"{setup.name} : Sweep",
             report_category="Far Fields",
             context=sphere.name,
             variations={"Freq": ["All"], "Phi": ["0deg"], "Theta": ["0deg"]},
             primary_sweep_variable="Freq",
         ),
-        "retrieve rETotal",
+        "retrieve the far-field quantities",
     )
-    frequency, values = require(
-        data.get_expression_data("rETotal", formula="mag", convert_to_si=True),
-        "read the far-field magnitude",
-    )
-    if values is None or len(values) != 1 or not math.isfinite(values[0]):
-        raise RuntimeError("Expected one finite rETotal sample at Phi=0 and Theta=0.")
-    return frequency[0], values[0]
+    frequency, total = read_field_sample(data, "rETotal", "mag")
+    values = [total]
+    for component in expressions[1:]:
+        real_frequency, real = read_field_sample(data, component, "real")
+        imag_frequency, imag = read_field_sample(data, component, "imag")
+        if not (math.isclose(real_frequency, frequency) and math.isclose(imag_frequency, frequency)):
+            raise RuntimeError(f"{component} was returned at a different frequency than rETotal.")
+        values.extend((math.hypot(real, imag), real, imag))
+    return frequency, values
 
 
 def positive_float(value):
@@ -181,10 +203,18 @@ def open_results(path, resume):
 def read_completed_cases(stream, stls, args):
     contents = stream.read()
     reader = csv.DictReader(io.StringIO(contents, newline=""), strict=True)
-    if reader.fieldnames != BATCH_RESULT_COLUMNS or not contents.endswith(("\n", "\r")):
-        raise ValueError("The existing results CSV has an unexpected header or incomplete final line.")
+    columns = reader.fieldnames
+    component_columns = [*BATCH_RESULT_COLUMNS, *FIELD_COMPONENT_COLUMNS]
+    if columns not in (BATCH_RESULT_COLUMNS, component_columns):
+        raise ValueError("The existing results CSV has an unexpected header.")
+    has_components = columns == component_columns
+    if args.field_components is not None and args.field_components != has_components:
+        raise ValueError("The CSV header does not match the requested columns. Check the --field-components setting.")
+    if not contents.endswith(("\n", "\r")):
+        raise ValueError("The existing results CSV has an incomplete final line.")
 
     expected_names = {stl.name.casefold() for stl in stls}
+    field_columns = columns[columns.index("rETotal_V"):]
     completed = set()
     for row in reader:
         if None in row or None in row.values():
@@ -197,12 +227,12 @@ def read_completed_cases(stream, stls, args):
             or not math.isclose(float(row["frequency_hz"]), args.frequency_hz)
             or float(row["phi_deg"]) != 0
             or float(row["theta_deg"]) != 0
-            or not math.isfinite(float(row["rETotal_V"]))
+            or any(not math.isfinite(float(row[column])) for column in field_columns)
         ):
             raise ValueError(f"Existing result for {row['stl_file']} has different settings or invalid data.")
         completed.add(name)
     stream.seek(0, io.SEEK_END)
-    return completed
+    return completed, has_components
 
 
 def retry_project_path(project):
@@ -245,11 +275,11 @@ def run_surface(desktop, stl, project, args):
         if setup.name not in (hfss.setup_names or []):
             raise RuntimeError(f"HFSS did not return setup {setup.name!r} for this project.")
         require(hfss.analyze_setup(setup.name), "solve the SBR+ setup")
-        frequency, value = read_far_field(hfss, setup, sphere)
+        frequency, values = read_far_field(hfss, setup, sphere, args.field_components)
         if not math.isclose(frequency, args.frequency_hz):
             raise RuntimeError(f"Expected {args.frequency_hz} Hz, got {frequency} Hz.")
         require(hfss.save_project(), "save the solved project")
-        row = [frequency, 0, 0, args.field, value]
+        row = [frequency, 0, 0, args.field, *values]
     require(hfss.close_project(save=False), "close the project")
     return row
 
@@ -268,6 +298,12 @@ def main():
         choices=("total", "scattered"),
         default="total",
         help="Field to use for rETotal (default: total)",
+    )
+    parser.add_argument(
+        "--field-components",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Save rETheta and rEPhi (default for new runs, resume follows the existing CSV)",
     )
     parser.add_argument("--aedt-version", default="2025.2", help="Installed AEDT release (default: 2025.2)")
     parser.add_argument("--output-dir", type=Path, help="Directory for the HFSS projects and CSV")
@@ -304,7 +340,6 @@ def main():
     elif csv_path.exists() or failures_path.exists() or any(project.exists() for project in projects):
         parser.error(f"Output already exists in {output}. Choose a different --output-dir.")
     output.mkdir(parents=True, exist_ok=True)
-
     desktop = None
     failed_count = 0
     release_on_exception = settings.release_on_exception
@@ -316,15 +351,20 @@ def main():
         with csv_context as stream:
             if args.resume:
                 try:
-                    completed = read_completed_cases(stream, available_stls, args)
+                    completed, args.field_components = read_completed_cases(stream, available_stls, args)
                 except (ValueError, TypeError, csv.Error) as error:
                     parser.error(f"Cannot resume {csv_path}. {error}")
                 cases = [(stl, project) for stl, project in cases if stl.name.casefold() not in completed]
                 print(f"Resuming with {len(stls) - len(cases)} completed and {len(cases)} pending case(s).", flush=True)
+            elif args.field_components is None:
+                args.field_components = True
             if stream is not None:
                 writer = csv.writer(stream)
                 if not args.resume:
-                    writer.writerow(BATCH_RESULT_COLUMNS if batch else RESULT_COLUMNS)
+                    columns = BATCH_RESULT_COLUMNS if batch else RESULT_COLUMNS
+                    if args.field_components:
+                        columns = [*columns, *FIELD_COMPONENT_COLUMNS]
+                    writer.writerow(columns)
                     stream.flush()
             for stl, project in cases:
                 started = perf_counter()

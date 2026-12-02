@@ -2,7 +2,11 @@ param(
     [string[]]$FolderNames,
     [ValidateRange(1, 2147483647)]
     [int]$MaxFiles,
-    [switch]$MultiBounce
+    [switch]$MultiBounce,
+    [switch]$Resume,
+    [ValidateScript({ $_ -gt 0 -and $_ -lt [double]::PositiveInfinity })]
+    [double]$HeightM = 5000,
+    [switch]$FieldComponents
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,15 +29,21 @@ if ($missing) {
 
 $wrapperName = if ($MultiBounce) { 'run_hfss_multi_bounce.ps1' } else { 'run_hfss_single_bounce.ps1' }
 $wrapper = Join-Path $PSScriptRoot $wrapperName
-$limitArgs = @{}
+$batchArgs = @{ HeightM = $HeightM }
 if ($PSBoundParameters.ContainsKey('MaxFiles')) {
-    $limitArgs.MaxFiles = $MaxFiles
+    $batchArgs.MaxFiles = $MaxFiles
+}
+if ($Resume) {
+    $batchArgs.Resume = $true
+}
+if ($FieldComponents) {
+    $batchArgs.FieldComponents = $true
 }
 $failedFolders = @()
 $exitCode = 0
 foreach ($folder in $folders) {
     try {
-        & $wrapper -StlDirectory $folder.FullName @limitArgs
+        & $wrapper -StlDirectory $folder.FullName @batchArgs
         $folderExitCode = $LASTEXITCODE
     } catch {
         Write-Warning "Batch $($folder.Name) encountered an error. $($_.Exception.Message)"

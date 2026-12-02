@@ -1,7 +1,11 @@
 param(
     [string]$StlDirectory = '.\stl_files\H_0p3_sigma_0p3_h_500_seed_23',
     [ValidateRange(1, 2147483647)]
-    [int]$MaxFiles
+    [int]$MaxFiles,
+    [switch]$Resume,
+    [ValidateScript({ $_ -gt 0 -and $_ -lt [double]::PositiveInfinity })]
+    [double]$HeightM = 5000,
+    [switch]$FieldComponents
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,7 +24,7 @@ try {
     $hfssArgs = @(
         '.\run_hfss_sbr.py'
         $stlFolder.FullName
-        '--height-m', '5000'
+        '--height-m', ($HeightM.ToString('R', [Globalization.CultureInfo]::InvariantCulture))
         '--max-bounces', '5'
         '--ptd-utd', 'off'
         '--field', 'scattered'
@@ -28,6 +32,12 @@ try {
     )
     if ($PSBoundParameters.ContainsKey('MaxFiles')) {
         $hfssArgs += '--max-files', "$MaxFiles"
+    }
+    if ($Resume) {
+        $hfssArgs += '--resume'
+    }
+    if ($FieldComponents) {
+        $hfssArgs += '--field-components'
     }
 
     Write-Host "Starting $($stlFolder.Name)"
