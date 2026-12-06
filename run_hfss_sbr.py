@@ -27,6 +27,8 @@ FIELD_COMPONENT_COLUMNS = [
     for component in FIELD_COMPONENTS
     for part in ("mag", "real", "imag")
 ]
+NEAR_FIELD_EXPRESSIONS = ("NearEX", "NearEY", "NearETotal")
+NEAR_FIELD_COLUMNS = [f"{expression}_mag_V_per_m" for expression in NEAR_FIELD_EXPRESSIONS]
 
 
 def require(result, action):
@@ -99,24 +101,61 @@ def build_model(hfss, stl, height_m, frequency_hz, permittivity, stl_unit, field
         ),
         "create the far-field observation",
     )
+    setup = create_sbr_setup(hfss, "SBRSetup", sphere, frequency_hz, max_bounces, ptd_utd)
+    return setup, sphere
+
+
+def create_sbr_setup(hfss, name, observation, frequency_hz, max_bounces, ptd_utd, *, near_field=False):
     setup = require(
         hfss.create_setup(
-            name="SBRSetup",
-            RadiationSetup=sphere.name,
+            name=name,
+            RadiationSetup=observation.name,
             ComputeFarFields=True,
             MaxNumberOfBounces=max_bounces,
             PTDUTDSimulationSettings=PTD_UTD_SETTINGS[ptd_utd],
         ),
-        "create the SBR+ setup",
+        f"create the SBR+ setup {name}",
     )
+    if near_field:
+        # This AEDT property is absent from PyAEDT's SBR+ setup template.
+        require(setup.update({"RadiationSetupIsNearField": True}), f"set the near-field domain for {name}")
     require(
         setup.add_subrange("SinglePoints", frequency_hz, unit="Hz", clear=True),
-        "set the solve frequency",
+        f"set the solve frequency for {name}",
     )
-    return setup, sphere
+    return setup
 
 
-def read_field_sample(data, expression, formula):
+def build_near_field(hfss, args):
+    observation_cs = require(
+        hfss.modeler.create_coordinate_system(
+            origin=[0, 0, "h"],
+            reference_cs="Global",
+            x_pointing=[1, 0, 0],
+            y_pointing=[0, 1, 0],
+            name="DipoleHeightCS",
+        ),
+        "create the translated near-field coordinate system",
+    )
+    rectangle = require(
+        hfss.insert_near_field_rectangle(
+            u_length=1,
+            v_length=1,
+            u_samples=11,
+            v_samples=11,
+            units="meter",
+            custom_coordinate_system=observation_cs.name,
+            name="DipoleHeightRectangle",
+        ),
+        "create the near-field rectangle",
+    )
+    setup = create_sbr_setup(
+        hfss, "SBRNearField", rectangle, args.frequency_hz, args.max_bounces, args.ptd_utd, near_field=True
+    )
+    return setup, rectangle
+
+
+def read_field_sample(data, expression, formula, location="Phi=0 and Theta=0"):
     frequency, values = require(
         data.get_expression_data(expression, formula=formula, convert_to_si=True),
         f"read {formula}({expression})",
@@ -125,7 +164,7 @@ def read_field_sample(data, expression, formula):
         samples is None or len(samples) != 1 or not math.isfinite(samples[0])
         for samples in (frequency, values)
     ):
-        raise RuntimeError(f"Expected one finite {formula}({expression}) sample at Phi=0 and Theta=0.")
+        raise RuntimeError(f"Expected one finite {formula}({expression}) sample at {location}.")
     return frequency[0], values[0]
 
 
@@ -151,6 +190,34 @@ def read_far_field(hfss, setup, sphere, field_components=True):
             raise RuntimeError(f"{component} was returned at a different frequency than rETotal.")
         values.extend((math.hypot(real, imag), real, imag))
     return frequency, values
+
+
+def read_near_field(hfss, setup, rectangle, frequency_hz):
+    data = require(
+        hfss.post.get_solution_data(
+            expressions=list(NEAR_FIELD_EXPRESSIONS),
+            setup_sweep_name=f"{setup.name} : Sweep",
+            report_category="Near Fields",
+            context=rectangle.name,
+            variations={"Freq": ["All"], "_u": ["All"], "_v": ["All"]},
+            primary_sweep_variable="Freq",
+        ),
+        "retrieve the near-field quantities",
+    )
+    for axis in ("_u", "_v"):
+        center = [value for value in data.intrinsics.get(axis, ()) if math.isclose(value, 0, abs_tol=1e-9)]
+        if len(center) != 1:
+            raise RuntimeError(f"Expected one near-field grid coordinate at {axis}=0.")
+        # Use the solver's sampled value for PyAEDT's exact intrinsic lookup.
+        data.active_intrinsic[axis] = center[0]
+
+    values = []
+    for expression in NEAR_FIELD_EXPRESSIONS:
+        frequency, value = read_field_sample(data, expression, "mag", location="u=0 and v=0")
+        if not math.isclose(frequency, frequency_hz):
+            raise RuntimeError(f"Expected {expression} at {frequency_hz} Hz, got {frequency} Hz.")
+        values.append(value)
+    return values
 
 
 def positive_float(value):
@@ -203,13 +270,19 @@ def open_results(path, resume):
 def read_completed_cases(stream, stls, args):
     contents = stream.read()
     reader = csv.DictReader(io.StringIO(contents, newline=""), strict=True)
-    columns = reader.fieldnames
+    columns = reader.fieldnames or []
+    has_near_field = columns[-len(NEAR_FIELD_COLUMNS):] == NEAR_FIELD_COLUMNS
+    far_columns = columns[:-len(NEAR_FIELD_COLUMNS)] if has_near_field else columns
     component_columns = [*BATCH_RESULT_COLUMNS, *FIELD_COMPONENT_COLUMNS]
-    if columns not in (BATCH_RESULT_COLUMNS, component_columns):
+    if far_columns not in (BATCH_RESULT_COLUMNS, component_columns):
         raise ValueError("The existing results CSV has an unexpected header.")
-    has_components = columns == component_columns
+    has_components = far_columns == component_columns
     if args.field_components is not None and args.field_components != has_components:
         raise ValueError("The CSV header does not match the requested columns. Check the --field-components setting.")
+    if args.near_field and not has_near_field:
+        raise ValueError("This CSV lacks near-field columns. Choose a new --output-dir for a paired run.")
+    if has_near_field and args.field != "scattered":
+        raise ValueError("Paired near- and far-field runs require --field scattered.")
     if not contents.endswith(("\n", "\r")):
         raise ValueError("The existing results CSV has an incomplete final line.")
 
@@ -232,7 +305,7 @@ def read_completed_cases(stream, stls, args):
             raise ValueError(f"Existing result for {row['stl_file']} has different settings or invalid data.")
         completed.add(name)
     stream.seek(0, io.SEEK_END)
-    return completed, has_components
+    return completed, has_components, has_near_field
 
 
 def retry_project_path(project):
@@ -267,6 +340,8 @@ def run_surface(desktop, stl, project, args):
         max_bounces=args.max_bounces,
         ptd_utd=args.ptd_utd,
     )
+    if args.near_field:
+        near_setup, rectangle = build_near_field(hfss, args)
     require(hfss.save_project(), "save the project")
     print(f"Saved {project}", flush=True)
 
@@ -278,6 +353,11 @@ def run_surface(desktop, stl, project, args):
         frequency, values = read_far_field(hfss, setup, sphere, args.field_components)
         if not math.isclose(frequency, args.frequency_hz):
             raise RuntimeError(f"Expected {args.frequency_hz} Hz, got {frequency} Hz.")
+        if args.near_field:
+            if near_setup.name not in (hfss.setup_names or []):
+                raise RuntimeError(f"HFSS did not return setup {near_setup.name!r} for this project.")
+            require(hfss.analyze_setup(near_setup.name), "solve the SBR+ near-field setup")
+            values.extend(read_near_field(hfss, near_setup, rectangle, frequency))
         require(hfss.save_project(), "save the solved project")
         row = [frequency, 0, 0, args.field, *values]
     require(hfss.close_project(save=False), "close the project")
@@ -305,12 +385,15 @@ def main():
         default=None,
         help="Save rETheta and rEPhi (default for new runs, resume follows the existing CSV)",
     )
+    parser.add_argument("--near-field", action="store_true", help="Also save scattered E at the dipole location")
     parser.add_argument("--aedt-version", default="2025.2", help="Installed AEDT release (default: 2025.2)")
     parser.add_argument("--output-dir", type=Path, help="Directory for the HFSS projects and CSV")
     parser.add_argument("--build-only", action="store_true", help="Save the projects without running the solver")
     parser.add_argument("--max-files", type=positive_int, help="Use at most this many STLs in numeric filename order")
     parser.add_argument("--resume", action="store_true", help="Append missing STL results to an existing batch CSV")
     args = parser.parse_args()
+    if args.near_field and args.field != "scattered":
+        parser.error("--near-field requires --field scattered because the observation point is at the dipole.")
 
     source = args.stl.resolve()
     batch = source.is_dir()
@@ -351,7 +434,9 @@ def main():
         with csv_context as stream:
             if args.resume:
                 try:
-                    completed, args.field_components = read_completed_cases(stream, available_stls, args)
+                    completed, args.field_components, args.near_field = read_completed_cases(
+                        stream, available_stls, args
+                    )
                 except (ValueError, TypeError, csv.Error) as error:
                     parser.error(f"Cannot resume {csv_path}. {error}")
                 cases = [(stl, project) for stl, project in cases if stl.name.casefold() not in completed]
@@ -364,6 +449,8 @@ def main():
                     columns = BATCH_RESULT_COLUMNS if batch else RESULT_COLUMNS
                     if args.field_components:
                         columns = [*columns, *FIELD_COMPONENT_COLUMNS]
+                    if args.near_field:
+                        columns = [*columns, *NEAR_FIELD_COLUMNS]
                     writer.writerow(columns)
                     stream.flush()
             for stl, project in cases:
