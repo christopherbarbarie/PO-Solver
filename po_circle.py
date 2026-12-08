@@ -43,7 +43,7 @@ def plot_ratio(altitudes, ratios, wavelength):
     ax.set_ylim(min(ratios) - pad, 1 + pad)
     ax.ticklabel_format(axis='y', useOffset=False)
     ax.set_xlabel(r'Altitude ($h/\lambda$)')
-    ax.set_ylabel(r'Normalised Phase Integral Power ($I^2/(h\lambda)^2$)')
+    ax.set_ylabel(r'Normalised Phase Integral Power')
     return fig, ax
 
 def main():
