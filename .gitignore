@@ -225,3 +225,4 @@ __marimo__/
 *.npz
 *.csv
 hfss_data
+/stl_files/

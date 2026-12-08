@@ -6,8 +6,11 @@ dependencies = [
     "cmasher>=1.9.4",
     "matplotlib>=3.11.2",
     "numpy>=2.5.4",
+    "plotly>=7.1.0",
+    "pyglet<2",
     "roughsynth",
     "scipy>=1.18.1",
+    "trimesh>=5.2.2",
 ]
 
 [tool.uv.sources]
